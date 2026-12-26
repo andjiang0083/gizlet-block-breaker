@@ -25,6 +25,11 @@ case "$target" in
         mkdir -p "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin"
         cp target/release/blockbreaker "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin/"
         
+        # Copy icon from project root
+        if [[ -f icon.png ]]; then
+            cp icon.png "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/icon.png"
+        fi
+        
         # Create manifest.json
         cat > "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/manifest.json" <<EOF
 {
