@@ -49,11 +49,12 @@ EOF
         cd ../..
         
         # Create .gzl package (ZIP format) with proper naming for Gizlet Store
+        # Naming convention: <id>-<version>-<target>-<tier>.gzl
         cd "dist/blockbreaker-$version-aarch64-unknown-linux-gnu"
-        zip -r "../blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl" . -x "*.DS_Store"
+        zip -r "../io.andjiang0083.blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl" . -x "*.DS_Store"
         cd ../..
         
-        echo "Created dist/blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl"
+        echo "Created dist/io.andjiang0083.blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl"
         ;;
     *)
         echo "Unsupported target: $target" >&2
