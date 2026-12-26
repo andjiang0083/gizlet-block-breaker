@@ -48,12 +48,12 @@ EOF
         find . -type f ! -name CHECKSUMS -exec sha256sum {} \; | sed 's|  \./|  |' > CHECKSUMS
         cd ../..
         
-        # Create .gzl package (ZIP format)
+        # Create .gzl package (ZIP format) with proper naming for Gizlet Store
         cd "dist/blockbreaker-$version-aarch64-unknown-linux-gnu"
-        zip -r "../blockbreaker-$version-aarch64-unknown-linux-gnu.gzl" . -x "*.DS_Store"
+        zip -r "../blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl" . -x "*.DS_Store"
         cd ../..
         
-        echo "Created dist/blockbreaker-$version-aarch64-unknown-linux-gnu.gzl"
+        echo "Created dist/blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl"
         ;;
     *)
         echo "Unsupported target: $target" >&2
