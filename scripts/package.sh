@@ -15,15 +15,22 @@ target=${1:-aarch64-unknown-linux-gnu}
 echo "Building package for target: $target"
 echo "Version: $version"
 
-# Build release binary
-cargo build --release --locked
+# On Gizlet OS the CI sets GIZLET_RAYLIB_LIB: build against the runtime's
+# prebuilt DRM libraylib.so (feature gizlet-os, raylib-sys/nobuild).
+# Without it, build a desktop raylib from source.
+if [[ -n "${GIZLET_RAYLIB_LIB:-}" ]]; then
+    echo "Linking Gizlet runtime raylib from $GIZLET_RAYLIB_LIB"
+    cargo build --release --locked --target aarch64-unknown-linux-gnu --features gizlet-os
+else
+    cargo build --release --locked
+fi
 
 case "$target" in
     aarch64-unknown-linux-gnu)
         echo "Gizlet OS package (ARM64)"
         # Create package directory structure
         mkdir -p "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin"
-        cp target/release/blockbreaker "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin/"
+        cp target/aarch64-unknown-linux-gnu/release/blockbreaker "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin/"
         
         # Copy icon from project root
         if [[ -f icon.png ]]; then
@@ -60,53 +67,6 @@ EOF
         cd ../..
         
         echo "Created dist/io.andjiang0083.blockbreaker-$version-aarch64-unknown-linux-gnu-lite.gzl"
-        ;;
-    wasm32-unknown-emscripten)
-        echo "Web package (WASM)"
-        # For now, create a placeholder web package
-        mkdir -p "dist/blockbreaker-$version-wasm32-unknown-emscripten"
-        cat > "dist/blockbreaker-$version-wasm32-unknown-emscripten/index.html" <<EOF
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <title>Block Breaker</title>
-</head>
-<body>
-    <p>Web version coming soon</p>
-</body>
-</html>
-EOF
-        
-        # Create manifest.json
-        cat > "dist/blockbreaker-$version-wasm32-unknown-emscripten/manifest.json" <<EOF
-{
-  "schema": 1,
-  "id": "io.andjiang0083.blockbreaker",
-  "name": "Block Breaker",
-  "version": "$version",
-  "category": "game",
-  "description": "Classic block-breaking game",
-  "color": "#3b82f6",
-  "runtime": 1,
-  "icon": "icon.png",
-  "target": "wasm32-unknown-emscripten",
-  "tier": "full",
-  "entry": "index.html"
-}
-EOF
-        
-        # Create CHECKSUMS file
-        cd "dist/blockbreaker-$version-wasm32-unknown-emscripten"
-        find . -type f ! -name CHECKSUMS -exec sha256sum {} \; | sed 's|  \./|  |' > CHECKSUMS
-        cd ../..
-        
-        # Create .gzl package
-        cd "dist/blockbreaker-$version-wasm32-unknown-emscripten"
-        zip -r "../io.andjiang0083.blockbreaker-$version-wasm32-unknown-emscripten-full.gzl" . -x "*.DS_Store"
-        cd ../..
-        
-        echo "Created dist/io.andjiang0083.blockbreaker-$version-wasm32-unknown-emscripten-full.gzl"
         ;;
     *)
         echo "Unsupported target: $target" >&2

@@ -1,176 +1,267 @@
-use raylib::prelude::*;
+use std::ffi::CString;
 
-const BRICK_ROWS: i32 = 5;
-const BRICK_COLS: i32 = 10;
-const BRICK_WIDTH: i32 = 60;
-const BRICK_HEIGHT: i32 = 20;
-const PADDLE_WIDTH: i32 = 100;
-const PADDLE_HEIGHT: i32 = 15;
-const BALL_RADIUS: i32 = 8;
+use gizlet_device_input::{Button, Input};
+use raylib_sys as ffi;
+
+const ROWS: usize = 5;
+const COLS: usize = 10;
+const START_LIVES: u32 = 3;
 
 #[derive(Clone, Copy)]
-struct Brick {
-    x: i32,
-    y: i32,
-    hit: bool,
+struct Layout {
+    brick_w: f32,
+    brick_h: f32,
+    gap: f32,
+    margin: f32,
+    top: f32,
+    paddle_w: f32,
+    paddle_h: f32,
+    paddle_y: f32,
+    ball_r: f32,
 }
 
-#[derive(Clone, Copy)]
-struct Ball {
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
+fn layout(sw: f32, sh: f32) -> Layout {
+    let margin = (sw * 0.03).clamp(10.0, 24.0);
+    let gap = (sw * 0.006).clamp(3.0, 6.0);
+    let brick_w = (sw - 2.0 * margin - (COLS as f32 - 1.0) * gap) / COLS as f32;
+    let brick_h = (brick_w * 0.38).clamp(12.0, 30.0);
+    let top = (sh * 0.12).clamp(36.0, 90.0);
+    let paddle_w = (sw * 0.16).clamp(56.0, 150.0);
+    Layout {
+        brick_w,
+        brick_h,
+        gap,
+        margin,
+        top,
+        paddle_w,
+        paddle_h: 14.0,
+        paddle_y: sh - 44.0,
+        ball_r: (sw * 0.012).clamp(6.0, 12.0),
+    }
+}
+
+fn brick_rect(l: &Layout, row: usize, col: usize) -> (f32, f32, f32, f32) {
+    (
+        l.margin + col as f32 * (l.brick_w + l.gap),
+        l.top + row as f32 * (l.brick_h + l.gap),
+        l.brick_w,
+        l.brick_h,
+    )
+}
+
+fn color(r: u8, g: u8, b: u8) -> ffi::Color {
+    ffi::Color { r, g, b, a: 255 }
+}
+
+fn draw_text(text: &str, x: i32, y: i32, size: i32, c: ffi::Color) {
+    if let Ok(s) = CString::new(text) {
+        unsafe { ffi::DrawText(s.as_ptr(), x, y, size, c) };
+    }
+}
+
+fn text_width(text: &str, size: i32) -> i32 {
+    if let Ok(s) = CString::new(text) {
+        unsafe { ffi::MeasureText(s.as_ptr(), size) }
+    } else {
+        0
+    }
+}
+
+fn serve(sw: f32, sh: f32, speed: f32) -> (f32, f32, f32, f32) {
+    // Ball starts centered, moving up at a slight angle.
+    let dir = 0.35f32;
+    let len = (1.0 + dir * dir).sqrt();
+    (sw / 2.0, sh * 0.62, speed * dir / len, -speed / len)
 }
 
 fn main() {
-    let (mut rl, thread) = raylib::init().size(0, 0).title("Block Breaker").build();
-
-    let mut paddle_x = 400.0;
-    let mut ball = Ball {
-        x: 400.0,
-        y: 300.0,
-        vx: 5.0,
-        vy: -5.0,
-    };
-    let mut bricks: Vec<Brick> = Vec::new();
-    let mut score = 0;
-    let mut game_over = false;
-
-    // Initialize bricks
-    let start_x = 100;
-    let start_y = 50;
-    for row in 0..BRICK_ROWS {
-        for col in 0..BRICK_COLS {
-            bricks.push(Brick {
-                x: start_x + col * (BRICK_WIDTH + 5),
-                y: start_y + row * (BRICK_HEIGHT + 5),
-                hit: false,
-            });
+    unsafe {
+        ffi::SetTraceLogLevel(ffi::TraceLogLevel::LOG_ERROR as i32);
+        if !cfg!(target_os = "linux") {
+            let mut flags: u32 = 0;
+            flags |= ffi::ConfigFlags::FLAG_WINDOW_RESIZABLE as u32;
+            flags |= ffi::ConfigFlags::FLAG_WINDOW_HIGHDPI as u32;
+            ffi::SetConfigFlags(flags);
         }
+        // On Gizlet OS (Linux/DRM) 0,0 opens at the display's own size;
+        // on desktop use a fixed window.
+        let (w, h) = if cfg!(target_os = "linux") { (0, 0) } else { (800, 600) };
+        let title = CString::new("Block Breaker").unwrap();
+        ffi::InitWindow(w, h, title.as_ptr());
+        if !ffi::IsWindowReady() {
+            eprintln!("blockbreaker: the display could not be opened");
+            std::process::exit(1);
+        }
+        ffi::SetExitKey(0);
+        ffi::SetTargetFPS(60);
     }
 
-    while !rl.window_should_close() {
-        let screen_width = rl.get_screen_width();
-        let screen_height = rl.get_screen_height();
+    let mut input = Input::default();
+    let mut score: u32 = 0;
+    let mut lives: u32 = START_LIVES;
+    let mut hits = vec![false; ROWS * COLS];
+    let mut paddle_x: f32 = 0.0;
+    let mut ball = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut started = false;
+    let mut game_over = false;
+    let mut won = false;
+    let mut last_size = (0, 0);
 
-        // Update paddle position
-        if rl.is_key_down(KeyboardKey::KEY_LEFT) || rl.is_gamepad_button_down(0, GamepadButton::GAMEPAD_BUTTON_LEFT_FACE_LEFT) {
-            paddle_x -= 8.0;
-        }
-        if rl.is_key_down(KeyboardKey::KEY_RIGHT) || rl.is_gamepad_button_down(0, GamepadButton::GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) {
-            paddle_x += 8.0;
+    while unsafe { !ffi::WindowShouldClose() } {
+        let sw = unsafe { ffi::GetScreenWidth() as f32 };
+        let sh = unsafe { ffi::GetScreenHeight() as f32 };
+        let l = layout(sw, sh);
+        let speed = sw.max(sh) * 0.42;
+        let dt = unsafe { ffi::GetFrameTime() }.clamp(0.0, 0.05);
+
+        if (sw as i32, sh as i32) != last_size {
+            last_size = (sw as i32, sh as i32);
+            paddle_x = sw / 2.0;
+            if !started {
+                ball = serve(sw, sh, speed);
+            }
         }
 
-        // Clamp paddle
-        if paddle_x < PADDLE_WIDTH as f32 / 2.0 {
-            paddle_x = PADDLE_WIDTH as f32 / 2.0;
+        let frame = input.read(unsafe { ffi::GetTime() });
+
+        if game_over && frame.active(Button::A) {
+            score = 0;
+            lives = START_LIVES;
+            hits = vec![false; ROWS * COLS];
+            game_over = false;
+            won = false;
+            started = false;
+            paddle_x = sw / 2.0;
+            ball = serve(sw, sh, speed);
         }
-        if paddle_x > screen_width as f32 - PADDLE_WIDTH as f32 / 2.0 {
-            paddle_x = screen_width as f32 - PADDLE_WIDTH as f32 / 2.0;
+
+        if !started && frame.active(Button::A) {
+            started = true;
         }
 
         if !game_over {
-            // Update ball
-            ball.x += ball.vx;
-            ball.y += ball.vy;
-
-            // Ball collision with walls
-            if ball.x - BALL_RADIUS as f32 <= 0.0 || ball.x + BALL_RADIUS as f32 >= screen_width as f32 {
-                ball.vx = -ball.vx;
+            // Paddle movement.
+            let paddle_speed = sw.max(sh) * 0.95;
+            if frame.mapped.down(Button::Left) {
+                paddle_x -= paddle_speed * dt;
             }
-            if ball.y - BALL_RADIUS as f32 <= 0.0 {
-                ball.vy = -ball.vy;
+            if frame.mapped.down(Button::Right) {
+                paddle_x += paddle_speed * dt;
             }
+            paddle_x = paddle_x.clamp(l.paddle_w / 2.0, sw - l.paddle_w / 2.0);
 
-            // Ball collision with paddle
-            let paddle_y = screen_height as f32 - 50.0;
-            if ball.y + BALL_RADIUS as f32 >= paddle_y
-                && ball.y + BALL_RADIUS as f32 <= paddle_y + PADDLE_HEIGHT as f32
-                && ball.x >= paddle_x - PADDLE_WIDTH as f32 / 2.0
-                && ball.x <= paddle_x + PADDLE_WIDTH as f32 / 2.0
-            {
-                ball.vy = -ball.vy;
-            }
+            if started {
+                ball.0 += ball.2 * dt;
+                ball.1 += ball.3 * dt;
 
-            // Ball collision with bricks
-            for brick in bricks.iter_mut() {
-                if !brick.hit
-                    && ball.x + BALL_RADIUS as f32 >= brick.x as f32
-                    && ball.x - BALL_RADIUS as f32 <= (brick.x + BRICK_WIDTH) as f32
-                    && ball.y + BALL_RADIUS as f32 >= brick.y as f32
-                    && ball.y - BALL_RADIUS as f32 <= (brick.y + BRICK_HEIGHT) as f32
+                // Walls.
+                if ball.0 - l.ball_r <= 0.0 || ball.0 + l.ball_r >= sw {
+                    ball.2 = -ball.2;
+                    ball.0 = ball.0.clamp(l.ball_r, sw - l.ball_r);
+                }
+                if ball.1 - l.ball_r <= 0.0 {
+                    ball.3 = -ball.3;
+                    ball.1 = l.ball_r;
+                }
+
+                // Paddle: bounce with angle from hit offset.
+                if ball.3 > 0.0
+                    && ball.1 + l.ball_r >= l.paddle_y
+                    && ball.1 - l.ball_r <= l.paddle_y + l.paddle_h
+                    && ball.0 >= paddle_x - l.paddle_w / 2.0
+                    && ball.0 <= paddle_x + l.paddle_w / 2.0
                 {
-                    brick.hit = true;
-                    ball.vy = -ball.vy;
-                    score += 10;
+                    let offset = ((ball.0 - paddle_x) / (l.paddle_w / 2.0)).clamp(-1.0, 1.0);
+                    let ang = offset * 1.0; // up to ~57 degrees
+                    let len = (1.0 + ang * ang).sqrt();
+                    ball.2 = speed * ang / len;
+                    ball.3 = -speed / len;
+                    ball.1 = l.paddle_y - l.ball_r;
+                }
+
+                // Bricks: circle vs rect, expanded by the ball radius.
+                for row in 0..ROWS {
+                    for col in 0..COLS {
+                        let idx = row * COLS + col;
+                        if hits[idx] {
+                            continue;
+                        }
+                        let (bx, by, bw, bh) = brick_rect(&l, row, col);
+                        if ball.0 + l.ball_r >= bx
+                            && ball.0 - l.ball_r <= bx + bw
+                            && ball.1 + l.ball_r >= by
+                            && ball.1 - l.ball_r <= by + bh
+                        {
+                            hits[idx] = true;
+                            score += 10;
+                            ball.3 = -ball.3;
+                        }
+                    }
+                }
+
+                // Ball lost.
+                if ball.1 - l.ball_r > sh {
+                    lives -= 1;
+                    if lives == 0 {
+                        game_over = true;
+                        won = false;
+                    } else {
+                        started = false;
+                        ball = serve(sw, sh, speed);
+                    }
+                }
+
+                if hits.iter().all(|&h| h) {
+                    game_over = true;
+                    won = true;
+                }
+            }
+        }
+
+        unsafe {
+            ffi::BeginDrawing();
+            ffi::ClearBackground(color(10, 12, 20));
+
+            // Bricks, brighter on upper rows.
+            for row in 0..ROWS {
+                for col in 0..COLS {
+                    if hits[row * COLS + col] {
+                        continue;
+                    }
+                    let (bx, by, bw, bh) = brick_rect(&l, row, col);
+                    let shade = (90 + (ROWS - row) * 28).min(255) as u8;
+                    ffi::DrawRectangle(bx as i32, by as i32, bw as i32, bh as i32, color(70, shade, 255));
                 }
             }
 
-            // Ball falls below screen
-            if ball.y - BALL_RADIUS as f32 > screen_height as f32 {
-                game_over = true;
-            }
-
-            // Check win condition
-            if bricks.iter().all(|b| b.hit) {
-                game_over = true;
-            }
-        }
-
-        // Draw
-        let mut d = rl.begin_drawing(&thread);
-        d.clear_background(Color::BLACK);
-
-        // Draw bricks
-        for brick in bricks.iter() {
-            if !brick.hit {
-                d.draw_rectangle(
-                    brick.x,
-                    brick.y,
-                    BRICK_WIDTH,
-                    BRICK_HEIGHT,
-                    Color::new(100, 150, 255, 255),
-                );
-            }
-        }
-
-        // Draw paddle
-        d.draw_rectangle(
-            (paddle_x - PADDLE_WIDTH as f32 / 2.0) as i32,
-            (screen_height - 50) as i32,
-            PADDLE_WIDTH,
-            PADDLE_HEIGHT,
-            Color::new(255, 255, 255, 255),
-        );
-
-        // Draw ball
-        d.draw_circle(
-            ball.x as i32,
-            ball.y as i32,
-            BALL_RADIUS as f32,
-            Color::new(255, 200, 50, 255),
-        );
-
-        // Draw score
-        d.draw_text(
-            &format!("Score: {}", score),
-            10,
-            10,
-            20,
-            Color::WHITE,
-        );
-
-        if game_over {
-            let msg = if bricks.iter().all(|b| b.hit) { "YOU WIN!" } else { "GAME OVER" };
-            let text_width = d.measure_text(msg, 40);
-            d.draw_text(
-                msg,
-                (screen_width - text_width) / 2,
-                screen_height / 2,
-                40,
-                Color::new(255, 100, 100, 255),
+            ffi::DrawRectangle(
+                (paddle_x - l.paddle_w / 2.0) as i32,
+                l.paddle_y as i32,
+                l.paddle_w as i32,
+                l.paddle_h as i32,
+                color(255, 255, 255),
             );
+            ffi::DrawCircle(ball.0 as i32, ball.1 as i32, l.ball_r, color(255, 200, 50));
+
+            draw_text(&format!("Score: {score}"), 12, 12, 20, color(255, 255, 255));
+            draw_text(&format!("Lives: {lives}"), 12, 38, 20, color(255, 255, 255));
+
+            if game_over {
+                let msg = if won { "YOU WIN!" } else { "GAME OVER" };
+                let size = 40;
+                let w = text_width(msg, size);
+                draw_text(msg, (sw as i32 - w) / 2, (sh as i32) / 2 - 40, size, color(255, 100, 100));
+                let hint = "Press A to play again";
+                let hw = text_width(hint, 20);
+                draw_text(hint, (sw as i32 - hw) / 2, (sh as i32) / 2, 20, color(255, 255, 255));
+            } else if !started {
+                let hint = "Press A to serve";
+                let hw = text_width(hint, 20);
+                draw_text(hint, (sw as i32 - hw) / 2, (sh as i32) / 2, 20, color(255, 255, 255));
+            }
+            ffi::EndDrawing();
         }
     }
+
+    unsafe { ffi::CloseWindow() };
 }
