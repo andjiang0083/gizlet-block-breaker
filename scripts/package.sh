@@ -21,10 +21,12 @@ cargo build --release --locked
 case "$target" in
     aarch64-unknown-linux-gnu)
         echo "Gizlet OS package (ARM64)"
-        # For now, create a placeholder package
-        mkdir -p dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin
-        cp target/release/blockbreaker dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin/
-        cat > dist/blockbreaker-$version-aarch64-unknown-linux-gnu/manifest.json <<EOF
+        # Create package directory structure
+        mkdir -p "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin"
+        cp target/release/blockbreaker "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/bin/"
+        
+        # Create manifest.json
+        cat > "dist/blockbreaker-$version-aarch64-unknown-linux-gnu/manifest.json" <<EOF
 {
   "schema": 1,
   "id": "io.andjiang0083.blockbreaker",
@@ -40,8 +42,18 @@ case "$target" in
   "entry": "bin/blockbreaker"
 }
 EOF
+        
+        # Create CHECKSUMS file
+        cd "dist/blockbreaker-$version-aarch64-unknown-linux-gnu"
+        find . -type f ! -name CHECKSUMS -exec sha256sum {} \; | sed 's|  \./|  |' > CHECKSUMS
+        cd ../..
+        
+        # Create .gzl package (ZIP format)
+        cd "dist/blockbreaker-$version-aarch64-unknown-linux-gnu"
+        zip -r "../blockbreaker-$version-aarch64-unknown-linux-gnu.gzl" . -x "*.DS_Store"
+        cd ../..
+        
         echo "Created dist/blockbreaker-$version-aarch64-unknown-linux-gnu.gzl"
-        tar -czf dist/blockbreaker-$version-aarch64-unknown-linux-gnu.gzl -C dist/blockbreaker-$version-aarch64-unknown-linux-gnu .
         ;;
     *)
         echo "Unsupported target: $target" >&2
