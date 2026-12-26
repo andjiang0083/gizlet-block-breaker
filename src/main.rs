@@ -1,6 +1,9 @@
+mod audio;
+
 use std::collections::VecDeque;
 use std::ffi::CString;
 
+use audio::Audio;
 use gizlet_device_input::{Button, Input};
 use raylib_sys as ffi;
 
@@ -286,6 +289,7 @@ fn main() {
     }
 
     let mut input = Input::default();
+    let mut audio = Audio::new();
     let mut rng = Rng(0x9E3779B9);
 
     let mut score: u32 = 0;
@@ -328,6 +332,12 @@ fn main() {
         }
 
         let frame = input.read(now);
+
+        // B toggles mute.
+        if frame.active(Button::B) {
+            audio.toggle_mute();
+        }
+        audio.tick();
 
         // Restart from game over / victory.
         if game_over && frame.active(Button::A) {
@@ -415,6 +425,7 @@ fn main() {
                 p.y < sh + 20.0
             });
             for p in caught {
+                audio.powerup();
                 match p.kind {
                     PowerKind::Wide => {
                         wide_t = 10.0;
@@ -533,6 +544,7 @@ fn main() {
                         b.y = l.paddle_y - l.ball_r;
                         combo = 0;
                         paddle_squash = 1.0;
+                        audio.paddle();
                         shake_t = 0.08;
                         shake_mag = 1.5;
                         spawn_burst(
@@ -562,6 +574,7 @@ fn main() {
                                 let center_y = by + bh / 2.0;
                                 hp[row][col] -= 1;
                                 let rgb = brick_color(max_hp[row][col]);
+                                audio.brick();
                                 if hp[row][col] == 0 {
                                     combo += 1;
                                     let gained = 10 * (1 + combo / 8);
@@ -633,6 +646,7 @@ fn main() {
 
                 if lost_all {
                     lives -= 1;
+                    audio.life_lost();
                     shake_t = 0.25;
                     shake_mag = 6.0;
                     spawn_burst(
@@ -647,6 +661,7 @@ fn main() {
                     if lives == 0 {
                         game_over = true;
                         won = false;
+                        audio.game_over();
                     } else {
                         started = false;
                         balls = vec![serve_ball(sw, sh)];
@@ -659,8 +674,10 @@ fn main() {
                     if level + 1 >= LEVELS.len() {
                         game_over = true;
                         won = true;
+                        audio.win();
                     } else {
                         level_clear_t = 1.5;
+                        audio.level_clear();
                         balls.clear();
                         powerups.clear();
                     }
@@ -910,5 +927,6 @@ fn main() {
         }
     }
 
+    audio.close();
     unsafe { ffi::CloseWindow() };
 }
