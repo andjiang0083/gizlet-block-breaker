@@ -76,28 +76,70 @@ fn arpeggio(freqs: &[f32], note_dur: f32, vol: f32) -> Vec<i16> {
     out
 }
 
-/// 16-step chiptune loop at 140 BPM: square melody + square bass.
+/// 32-step gentle loop at 108 BPM: sine-based melody with a soft third
+/// harmonic, harmony voice, sine bass, arpeggio texture, and a one-eighth
+/// echo on the melody layer. Chord progression: I - V - vi - IV.
 fn bgm_loop() -> Vec<i16> {
-    let eighth = 60.0 / 140.0 / 2.0; // seconds per eighth note
-    let melody = [
-        329.63, 392.0, 523.25, 392.0, 440.0, 392.0, 329.63, 293.66, 329.63, 392.0, 440.0, 523.25,
-        392.0, 329.63, 293.66, 329.63,
+    let eighth = 60.0 / 108.0 / 2.0; // seconds per eighth note
+    // 0 = rest. Bars: C, G, Am, F.
+    let melody: [f32; 32] = [
+        329.63, 0.0, 392.0, 0.0, 523.25, 0.0, 392.0, 0.0, // C
+        293.66, 0.0, 246.94, 0.0, 293.66, 0.0, 392.0, 0.0, // G
+        329.63, 0.0, 440.0, 0.0, 523.25, 0.0, 440.0, 0.0, // Am
+        349.23, 0.0, 440.0, 0.0, 392.0, 0.0, 329.63, 0.0, // F
     ];
-    // Bass plays a quarter note every two eighths.
-    let bass = [130.81, 98.0, 110.0, 87.31, 130.81, 98.0, 87.31, 98.0];
-    let total = (eighth * 16.0 * RATE as f32) as usize;
-    let mut out = Vec::with_capacity(total);
+    // Per bar: (bass root, chord third, chord fifth) in Hz.
+    let chords: [(f32, f32, f32); 4] = [
+        (130.81, 164.81, 196.0), // C:  C3 E3 G3
+        (98.0, 246.94, 146.83),  // G:  G2 B3 D3
+        (110.0, 130.81, 164.81), // Am: A2 C3 E3
+        (87.31, 220.0, 130.81),  // F:  F2 A3 C3
+    ];
+    let total = (eighth * 32.0 * RATE as f32) as usize;
+    let delay = (eighth * RATE as f32) as usize;
+    let mut melody_layer = vec![0.0f32; total];
+    let mut bed_layer = vec![0.0f32; total];
+
     for i in 0..total {
         let t = i as f32 / RATE as f32;
-        let step = (t / eighth).floor() as usize % 16;
+        let step = (t / eighth).floor() as usize % 32;
         let local = t - step as f32 * eighth;
-        let m_phase = (melody[step] * local).fract();
-        let m_wave = if m_phase < 0.5 { 1.0 } else { -1.0 };
-        let m_env = (-2.0 * local / eighth).exp();
-        let b_phase = (bass[step / 2] * local).fract();
-        let b_wave = if b_phase < 0.5 { 1.0 } else { -1.0 };
-        let b_env = (-1.5 * local / (eighth * 2.0)).exp();
-        let v = m_wave * 0.32 * m_env + b_wave * 0.24 * b_env;
+        let bar = step / 8;
+        let (root, third, fifth) = chords[bar];
+
+        // Melody: sine + soft third harmonic, gentle attack, slow decay.
+        if melody[step] > 0.0 {
+            let ph = melody[step] * local;
+            let attack = (local / 0.015).min(1.0);
+            let env = attack * (-1.8 * local / eighth).exp();
+            melody_layer[i] +=
+                (ph * std::f32::consts::TAU).sin() * 0.30 * env
+                    + (ph * 3.0 * std::f32::consts::TAU).sin() * 0.07 * env;
+        }
+        // Harmony: chord third, soft sine, on even steps.
+        if step % 2 == 0 {
+            let ph = third * local;
+            let env = (-1.6 * local / eighth).exp();
+            melody_layer[i] += (ph * std::f32::consts::TAU).sin() * 0.13 * env;
+        }
+        // Bass: root on steps 0 and 4 of each bar, decaying over two eighths.
+        let half = if step % 8 < 4 { step % 8 } else { step % 8 - 4 };
+        let local2 = local + half as f32 * eighth;
+        let ph = root * local2;
+        let env = (-1.4 * local2 / (eighth * 2.0)).exp();
+        bed_layer[i] += (ph * std::f32::consts::TAU).sin() * 0.22 * env;
+        // Arpeggio texture: root -> third -> fifth -> third, every eighth.
+        let arp_note = [root, third, fifth, third][step % 4];
+        let ph = arp_note * local;
+        let env = (-2.2 * local / eighth).exp();
+        bed_layer[i] += (ph * std::f32::consts::TAU).sin() * 0.08 * env;
+    }
+
+    // Mix, with a one-eighth echo on the melody layer only.
+    let mut out = Vec::with_capacity(total);
+    for i in 0..total {
+        let echo = if i >= delay { melody_layer[i - delay] * 0.22 } else { 0.0 };
+        let v = (melody_layer[i] + echo + bed_layer[i]).clamp(-1.0, 1.0);
         out.push((v * i16::MAX as f32) as i16);
     }
     out
@@ -192,5 +234,26 @@ impl Audio {
             ffi::UnloadSound(self.bgm);
             ffi::CloseAudioDevice();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgm_is_audible_and_not_clipping() {
+        let data = bgm_loop();
+        assert!(!data.is_empty());
+        let peak = data.iter().map(|s| s.abs()).max().unwrap();
+        assert!(peak > 5000, "BGM too quiet: peak {peak}");
+        assert!(peak < 32000, "BGM clipping: peak {peak}");
+        let rms = (data
+            .iter()
+            .map(|s| (*s as f32 / 32768.0).powi(2))
+            .sum::<f32>()
+            / data.len() as f32)
+            .sqrt();
+        assert!((0.05..0.4).contains(&rms), "BGM rms out of range: {rms}");
     }
 }
