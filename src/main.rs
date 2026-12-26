@@ -63,6 +63,66 @@ const LEVELS: &[(&str, &[&str])] = &[
             "3332222223",
         ],
     ),
+    (
+        "MINEFIELD",
+        &[
+            "X112211X11",
+            "111X21111X",
+            "X2111112X1",
+            "11211X1121",
+            "X11X2111X1",
+        ],
+    ),
+    (
+        "VAULT",
+        &[
+            "SSSSSSSSSS",
+            "S11111111S",
+            "S12222222S",
+            "S11111111S",
+            "SSSSSSSSSS",
+        ],
+    ),
+    (
+        "GOLD RUSH",
+        &[
+            "B1B1B1B1B1",
+            "1B1B1B1B1B",
+            "B1B1B1B1B1",
+            "1B1B1B1B1B",
+            "B1B1B1B1B1",
+        ],
+    ),
+    (
+        "SPIKE",
+        &[
+            "XSSXSSXSSX",
+            "S11111111S",
+            "X11111111X",
+            "S11111111S",
+            "XSSXSSXSSX",
+        ],
+    ),
+    (
+        "OVERDRIVE",
+        &[
+            "333X333X33",
+            "3X333333X3",
+            "3333333333",
+            "3X333333X3",
+            "333X333X33",
+        ],
+    ),
+];
+
+// Bonus round: a diamond of gold bricks. All 1-hit, 30 points,
+// guaranteed power-up drop.
+const BONUS_PATTERN: &[&str] = &[
+    "....B.....",
+    "...BBB....",
+    "..BBBBB...",
+    "...BBB....",
+    "....B.....",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,7 +237,10 @@ fn brick_color(hp: u8) -> (u8, u8, u8) {
     match hp {
         1 => (0, 229, 255),   // cyan
         2 => (255, 0, 200),   // magenta
-        _ => (255, 140, 0),   // orange
+        3 => (255, 140, 0),   // orange
+        4 => (255, 40, 40),   // explosive red
+        5 => (255, 210, 60),  // gold
+        _ => (150, 160, 175), // steel
     }
 }
 
@@ -193,8 +256,7 @@ fn serve_ball(sw: f32, sh: f32) -> Ball {
     }
 }
 
-fn load_level(idx: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
-    let (_, rows) = LEVELS[idx];
+fn parse_rows(rows: &[&str]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(10);
     let mut hp = Vec::new();
     let mut max_hp = Vec::new();
@@ -206,6 +268,9 @@ fn load_level(idx: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
                 '1' => 1,
                 '2' => 2,
                 '3' => 3,
+                'X' => 4, // explosive: one hit, blasts neighbours
+                'B' => 5, // gold: one hit, 30 points, always drops a power-up
+                'S' => 9, // steel: indestructible
                 _ => 0,
             };
             hrow.push(v);
@@ -219,6 +284,14 @@ fn load_level(idx: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
         max_hp.push(mrow);
     }
     (hp, max_hp, cols)
+}
+
+fn load_level(idx: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
+    parse_rows(LEVELS[idx].1)
+}
+
+fn load_bonus() -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
+    parse_rows(BONUS_PATTERN)
 }
 
 struct Rng(u32);
@@ -407,6 +480,10 @@ fn main() {
     let mut paddle_squash: f32 = 0.0;
     let mut last_size = (0, 0);
     let mut level_start: f64 = -1.0;
+    let mut in_bonus = false;
+    let mut pending_bonus = false;
+    let mut pending_level: usize = 0;
+    let mut level_banner_t: f32 = 1.2;
     // Ambient dust, generated once: (x fraction, y fraction, speed, size).
     let mut dust_rng = Rng(0xABCD_1234);
     let dust: Vec<(f32, f32, f32, f32)> = (0..36)
@@ -470,6 +547,9 @@ fn main() {
             popups.clear();
             powerups.clear();
             level_start = now;
+            in_bonus = false;
+            pending_bonus = false;
+            level_banner_t = 1.2;
         }
 
         if !started && !game_over && frame.active(Button::A) {
@@ -480,11 +560,20 @@ fn main() {
         if level_clear_t > 0.0 {
             level_clear_t -= dt;
             if level_clear_t <= 0.0 {
-                level += 1;
-                let (h, m, c) = load_level(level);
-                hp = h;
-                max_hp = m;
-                cols = c;
+                if pending_bonus {
+                    let (h, m, c) = load_bonus();
+                    hp = h;
+                    max_hp = m;
+                    cols = c;
+                    in_bonus = true;
+                } else {
+                    level = pending_level;
+                    let (h, m, c) = load_level(level);
+                    hp = h;
+                    max_hp = m;
+                    cols = c;
+                    in_bonus = false;
+                }
                 started = false;
                 combo = 0;
                 ramp_mult = 1.0;
@@ -492,8 +581,10 @@ fn main() {
                 balls = vec![serve_ball(sw, sh)];
                 powerups.clear();
                 level_start = now;
+                level_banner_t = 1.2;
             }
         }
+        level_banner_t = (level_banner_t - dt).max(0.0);
 
         if !game_over && level_clear_t <= 0.0 {
             // Effect timers.
@@ -682,12 +773,40 @@ fn main() {
                             {
                                 let center_x = bx + bw / 2.0;
                                 let center_y = by + bh / 2.0;
-                                hp[row][col] -= 1;
                                 let rgb = brick_color(max_hp[row][col]);
+                                // Steel bricks bounce the ball but never break.
+                                if hp[row][col] == 9 {
+                                    spawn_burst(
+                                        &mut particles,
+                                        &mut rng,
+                                        center_x,
+                                        center_y,
+                                        (200, 210, 220),
+                                        4,
+                                        90.0,
+                                    );
+                                    if fire_t <= 0.0 {
+                                        b.dy = -b.dy;
+                                    }
+                                    break 'brick;
+                                }
+                                let was_x = hp[row][col] == 4;
+                                let was_b = hp[row][col] == 5;
+                                if hp[row][col] <= 3 {
+                                    hp[row][col] -= 1;
+                                } else {
+                                    hp[row][col] = 0; // X and B break in one hit
+                                }
                                 audio.brick();
                                 if hp[row][col] == 0 {
                                     combo += 1;
-                                    let gained = 10 * (1 + combo / 8);
+                                    let gained = if was_b {
+                                        30
+                                    } else if was_x {
+                                        20
+                                    } else {
+                                        10 * (1 + combo / 8)
+                                    };
                                     score += gained;
                                     ramp_mult = (ramp_mult + 0.01).min(1.6);
                                     spawn_burst(
@@ -710,7 +829,7 @@ fn main() {
                                     });
                                     shake_t = 0.12;
                                     shake_mag = 3.0;
-                                    if rng.next() < DROP_CHANCE {
+                                    if was_b || rng.next() < DROP_CHANCE {
                                         let kind = match rng.next() {
                                             r if r < 0.25 => PowerKind::Wide,
                                             r if r < 0.45 => PowerKind::Multi,
@@ -725,8 +844,78 @@ fn main() {
                                             kind,
                                         });
                                     }
+                                    if was_x {
+                                        // Chain explosion: damage neighbours,
+                                        // chained X bricks explode too.
+                                        shake_t = 0.2;
+                                        shake_mag = 5.0;
+                                        let mut queue: VecDeque<(usize, usize)> =
+                                            VecDeque::new();
+                                        for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                            let nr = row as isize + dr;
+                                            let nc = col as isize + dc;
+                                            if nr >= 0
+                                                && nc >= 0
+                                                && (nr as usize) < hp.len()
+                                                && (nc as usize) < hp[nr as usize].len()
+                                                && hp[nr as usize][nc as usize] != 0
+                                                && hp[nr as usize][nc as usize] != 9
+                                            {
+                                                queue.push_back((nr as usize, nc as usize));
+                                            }
+                                        }
+                                        while let Some((nr, nc)) = queue.pop_front() {
+                                            if hp[nr][nc] == 0 || hp[nr][nc] == 9 {
+                                                continue;
+                                            }
+                                            let chain_x = hp[nr][nc] == 4;
+                                            if hp[nr][nc] <= 3 {
+                                                hp[nr][nc] -= 1;
+                                            } else {
+                                                hp[nr][nc] = 0;
+                                            }
+                                            let (c2x, c2y, c2w, c2h) =
+                                                brick_rect(&l, nr, nc);
+                                            spawn_burst(
+                                                &mut particles,
+                                                &mut rng,
+                                                c2x + c2w / 2.0,
+                                                c2y + c2h / 2.0,
+                                                brick_color(max_hp[nr][nc]),
+                                                10,
+                                                180.0,
+                                            );
+                                            if hp[nr][nc] == 0 {
+                                                combo += 1;
+                                                score += if chain_x { 20 } else { 10 };
+                                                if chain_x {
+                                                    for (dr, dc) in
+                                                        [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                                                    {
+                                                        let nnr = nr as isize + dr;
+                                                        let nnc = nc as isize + dc;
+                                                        if nnr >= 0
+                                                            && nnc >= 0
+                                                            && (nnr as usize) < hp.len()
+                                                            && (nnc as usize)
+                                                                < hp[nnr as usize].len()
+                                                            && hp[nnr as usize][nnc as usize]
+                                                                != 0
+                                                            && hp[nnr as usize][nnc as usize]
+                                                                != 9
+                                                        {
+                                                            queue.push_back((
+                                                                nnr as usize,
+                                                                nnc as usize,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
-                                    // Cracked, not destroyed: small burst, no bounce change.
+                                    // Cracked, not destroyed: small burst.
                                     spawn_burst(
                                         &mut particles,
                                         &mut rng,
@@ -779,13 +968,15 @@ fn main() {
                     }
                 }
 
-                // Level cleared?
-                if hp.iter().flatten().all(|&v| v == 0) {
-                    if level + 1 >= LEVELS.len() {
+                // Level cleared? (steel bricks never block completion)
+                if !hp.iter().flatten().any(|&v| (1..=5).contains(&v)) {
+                    if !in_bonus && level + 1 >= LEVELS.len() {
                         game_over = true;
                         won = true;
                         audio.win();
                     } else {
+                        pending_level = level + 1;
+                        pending_bonus = !in_bonus && (level + 1) % 2 == 0;
                         level_clear_t = 1.5;
                         audio.level_clear();
                         balls.clear();
@@ -1003,8 +1194,13 @@ fn main() {
             // HUD (neon).
             neon_text(&format!("Score: {score}"), 12 + ox as i32, 12 + oy as i32, 20, (0, 229, 255));
             neon_text(&format!("Lives: {lives}"), 12 + ox as i32, 38 + oy as i32, 20, (255, 0, 200));
+            let lv_text = if in_bonus {
+                "BONUS".to_string()
+            } else {
+                format!("LV{} {}", level + 1, LEVELS[level].0)
+            };
             neon_text(
-                &format!("LV{} {}", level + 1, LEVELS[level].0),
+                &lv_text,
                 12 + ox as i32,
                 64 + oy as i32,
                 20,
@@ -1034,13 +1230,26 @@ fn main() {
             }
 
             if level_clear_t > 0.0 {
-                let msg = "LEVEL CLEARED!";
+                let msg = if pending_bonus { "BONUS ROUND!" } else { "LEVEL CLEARED!" };
                 neon_text(
                     msg,
                     (sw as i32 - text_width(msg, 40)) / 2,
                     (sh as i32) / 2 - 20,
                     40,
                     (0, 255, 160),
+                );
+            } else if level_banner_t > 0.0 {
+                let msg = if in_bonus {
+                    "BONUS ROUND!".to_string()
+                } else {
+                    format!("LEVEL {} - {}", level + 1, LEVELS[level].0)
+                };
+                neon_text(
+                    &msg,
+                    (sw as i32 - text_width(&msg, 32)) / 2,
+                    (sh as i32) / 2 - 16,
+                    32,
+                    (0, 229, 255),
                 );
             } else if game_over {
                 let msg = if won { "YOU WIN!" } else { "GAME OVER" };
