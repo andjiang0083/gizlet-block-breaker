@@ -1,11 +1,113 @@
+use std::collections::VecDeque;
 use std::ffi::CString;
 
 use gizlet_device_input::{Button, Input};
 use raylib_sys as ffi;
 
-const ROWS: usize = 5;
-const COLS: usize = 10;
 const START_LIVES: u32 = 3;
+const MAX_LIVES: u32 = 5;
+const DROP_CHANCE: f32 = 0.35;
+
+// Level patterns: '.' = empty, '1'/'2'/'3' = brick hit points.
+const LEVELS: &[(&str, &[&str])] = &[
+    (
+        "WARM-UP",
+        &[
+            "1111111111",
+            "1111111111",
+            "1111111111",
+            "1111111111",
+            "1111111111",
+        ],
+    ),
+    (
+        "CHECKER",
+        &[
+            "1212121212",
+            "2121212121",
+            "1212121212",
+            "2121212121",
+            "1212121212",
+        ],
+    ),
+    (
+        "PYRAMID",
+        &[
+            "...1111...",
+            "..111111..",
+            ".11122211.",
+            "1122222211",
+            "1112222211",
+        ],
+    ),
+    (
+        "FORTRESS",
+        &[
+            "3222222223",
+            "2111111112",
+            "2111111112",
+            "2111111112",
+            "3222222223",
+        ],
+    ),
+    (
+        "BLAZE",
+        &[
+            "3332222223",
+            "3221111123",
+            "3211111123",
+            "3221111123",
+            "3332222223",
+        ],
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum PowerKind {
+    Wide,
+    Multi,
+    Slow,
+    Fire,
+    Life,
+}
+
+struct Ball {
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    trail: VecDeque<(f32, f32)>,
+}
+
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    max_life: f32,
+    size: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+struct Popup {
+    x: f32,
+    y: f32,
+    text: String,
+    life: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+struct PowerUp {
+    x: f32,
+    y: f32,
+    vy: f32,
+    kind: PowerKind,
+}
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -20,20 +122,17 @@ struct Layout {
     ball_r: f32,
 }
 
-fn layout(sw: f32, sh: f32) -> Layout {
+fn layout(sw: f32, sh: f32, cols: usize) -> Layout {
     let margin = (sw * 0.03).clamp(10.0, 24.0);
     let gap = (sw * 0.006).clamp(3.0, 6.0);
-    let brick_w = (sw - 2.0 * margin - (COLS as f32 - 1.0) * gap) / COLS as f32;
-    let brick_h = (brick_w * 0.38).clamp(12.0, 30.0);
-    let top = (sh * 0.12).clamp(36.0, 90.0);
-    let paddle_w = (sw * 0.16).clamp(56.0, 150.0);
+    let brick_w = (sw - 2.0 * margin - (cols as f32 - 1.0) * gap) / cols as f32;
     Layout {
         brick_w,
-        brick_h,
+        brick_h: (brick_w * 0.38).clamp(12.0, 30.0),
         gap,
         margin,
-        top,
-        paddle_w,
+        top: (sh * 0.12).clamp(36.0, 90.0),
+        paddle_w: (sw * 0.16).clamp(56.0, 150.0),
         paddle_h: 14.0,
         paddle_y: sh - 44.0,
         ball_r: (sw * 0.012).clamp(6.0, 12.0),
@@ -53,6 +152,10 @@ fn color(r: u8, g: u8, b: u8) -> ffi::Color {
     ffi::Color { r, g, b, a: 255 }
 }
 
+fn color_a(r: u8, g: u8, b: u8, a: u8) -> ffi::Color {
+    ffi::Color { r, g, b, a }
+}
+
 fn draw_text(text: &str, x: i32, y: i32, size: i32, c: ffi::Color) {
     if let Ok(s) = CString::new(text) {
         unsafe { ffi::DrawText(s.as_ptr(), x, y, size, c) };
@@ -67,11 +170,97 @@ fn text_width(text: &str, size: i32) -> i32 {
     }
 }
 
-fn serve(sw: f32, sh: f32, speed: f32) -> (f32, f32, f32, f32) {
-    // Ball starts centered, moving up at a slight angle.
+fn brick_color(hp: u8) -> (u8, u8, u8) {
+    match hp {
+        1 => (70, 120, 255),
+        2 => (230, 140, 40),
+        _ => (230, 60, 60),
+    }
+}
+
+fn serve_ball(sw: f32, sh: f32) -> Ball {
     let dir = 0.35f32;
     let len = (1.0 + dir * dir).sqrt();
-    (sw / 2.0, sh * 0.62, speed * dir / len, -speed / len)
+    Ball {
+        x: sw / 2.0,
+        y: sh * 0.62,
+        dx: dir / len,
+        dy: -1.0 / len,
+        trail: VecDeque::new(),
+    }
+}
+
+fn load_level(idx: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
+    let (_, rows) = LEVELS[idx];
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(10);
+    let mut hp = Vec::new();
+    let mut max_hp = Vec::new();
+    for row in rows {
+        let mut hrow = Vec::new();
+        let mut mrow = Vec::new();
+        for ch in row.chars() {
+            let v = match ch {
+                '1' => 1,
+                '2' => 2,
+                '3' => 3,
+                _ => 0,
+            };
+            hrow.push(v);
+            mrow.push(v);
+        }
+        while hrow.len() < cols {
+            hrow.push(0);
+            mrow.push(0);
+        }
+        hp.push(hrow);
+        max_hp.push(mrow);
+    }
+    (hp, max_hp, cols)
+}
+
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        // xorshift32
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x.max(1);
+        (self.0 % 10000) as f32 / 10000.0
+    }
+}
+
+fn spawn_burst(
+    parts: &mut Vec<Particle>,
+    rng: &mut Rng,
+    x: f32,
+    y: f32,
+    rgb: (u8, u8, u8),
+    count: usize,
+    speed: f32,
+) {
+    for _ in 0..count {
+        let ang = rng.next() * std::f32::consts::TAU;
+        let sp = speed * (0.3 + 0.7 * rng.next());
+        parts.push(Particle {
+            x,
+            y,
+            vx: ang.cos() * sp,
+            vy: ang.sin() * sp - speed * 0.4,
+            life: 0.35 + 0.35 * rng.next(),
+            max_life: 0.7,
+            size: 2.0 + 3.0 * rng.next(),
+            r: rgb.0,
+            g: rgb.1,
+            b: rgb.2,
+        });
+    }
+}
+
+fn eff_paddle_w(base: f32, wide_t: f32) -> f32 {
+    base * if wide_t > 0.0 { 1.6 } else { 1.0 }
 }
 
 fn main() {
@@ -97,49 +286,102 @@ fn main() {
     }
 
     let mut input = Input::default();
+    let mut rng = Rng(0x9E3779B9);
+
     let mut score: u32 = 0;
     let mut lives: u32 = START_LIVES;
-    let mut hits = vec![false; ROWS * COLS];
+    let mut level: usize = 0;
+    let (mut hp, mut max_hp, mut cols) = load_level(0);
     let mut paddle_x: f32 = 0.0;
-    let mut ball = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut balls: Vec<Ball> = Vec::new();
     let mut started = false;
     let mut game_over = false;
     let mut won = false;
+    let mut level_clear_t: f32 = 0.0;
+    let mut particles: Vec<Particle> = Vec::new();
+    let mut popups: Vec<Popup> = Vec::new();
+    let mut powerups: Vec<PowerUp> = Vec::new();
+    let mut combo: u32 = 0;
+    let mut ramp_mult: f32 = 1.0;
+    let mut wide_t: f32 = 0.0;
+    let mut slow_t: f32 = 0.0;
+    let mut fire_t: f32 = 0.0;
+    let mut shake_t: f32 = 0.0;
+    let mut shake_mag: f32 = 0.0;
+    let mut paddle_squash: f32 = 0.0;
     let mut last_size = (0, 0);
 
     while unsafe { !ffi::WindowShouldClose() } {
         let sw = unsafe { ffi::GetScreenWidth() as f32 };
         let sh = unsafe { ffi::GetScreenHeight() as f32 };
-        let l = layout(sw, sh);
-        let speed = sw.max(sh) * 0.42;
+        let l = layout(sw, sh, cols);
+        let base_speed = sw.max(sh) * 0.42 * (1.0 + 0.08 * level as f32);
         let dt = unsafe { ffi::GetFrameTime() }.clamp(0.0, 0.05);
+        let now = unsafe { ffi::GetTime() };
 
         if (sw as i32, sh as i32) != last_size {
             last_size = (sw as i32, sh as i32);
             paddle_x = sw / 2.0;
-            if !started {
-                ball = serve(sw, sh, speed);
+            if balls.is_empty() {
+                balls.push(serve_ball(sw, sh));
             }
         }
 
-        let frame = input.read(unsafe { ffi::GetTime() });
+        let frame = input.read(now);
 
+        // Restart from game over / victory.
         if game_over && frame.active(Button::A) {
             score = 0;
             lives = START_LIVES;
-            hits = vec![false; ROWS * COLS];
+            level = 0;
+            let (h, m, c) = load_level(0);
+            hp = h;
+            max_hp = m;
+            cols = c;
             game_over = false;
             won = false;
             started = false;
+            combo = 0;
+            ramp_mult = 1.0;
+            wide_t = 0.0;
+            slow_t = 0.0;
+            fire_t = 0.0;
             paddle_x = sw / 2.0;
-            ball = serve(sw, sh, speed);
+            balls = vec![serve_ball(sw, sh)];
+            particles.clear();
+            popups.clear();
+            powerups.clear();
         }
 
-        if !started && frame.active(Button::A) {
+        if !started && !game_over && frame.active(Button::A) {
             started = true;
         }
 
-        if !game_over {
+        // Level-clear banner counts down, then advances.
+        if level_clear_t > 0.0 {
+            level_clear_t -= dt;
+            if level_clear_t <= 0.0 {
+                level += 1;
+                let (h, m, c) = load_level(level);
+                hp = h;
+                max_hp = m;
+                cols = c;
+                started = false;
+                combo = 0;
+                ramp_mult = 1.0;
+                paddle_x = sw / 2.0;
+                balls = vec![serve_ball(sw, sh)];
+                powerups.clear();
+            }
+        }
+
+        if !game_over && level_clear_t <= 0.0 {
+            // Effect timers.
+            wide_t = (wide_t - dt).max(0.0);
+            slow_t = (slow_t - dt).max(0.0);
+            fire_t = (fire_t - dt).max(0.0);
+            paddle_squash = (paddle_squash - dt * 6.0).max(0.0);
+
             // Paddle movement.
             let paddle_speed = sw.max(sh) * 0.95;
             if frame.mapped.down(Button::Left) {
@@ -148,116 +390,521 @@ fn main() {
             if frame.mapped.down(Button::Right) {
                 paddle_x += paddle_speed * dt;
             }
-            paddle_x = paddle_x.clamp(l.paddle_w / 2.0, sw - l.paddle_w / 2.0);
+            let eff_pw = eff_paddle_w(l.paddle_w, wide_t);
+            paddle_x = paddle_x.clamp(eff_pw / 2.0, sw - eff_pw / 2.0);
 
-            if started {
-                ball.0 += ball.2 * dt;
-                ball.1 += ball.3 * dt;
-
-                // Walls.
-                if ball.0 - l.ball_r <= 0.0 || ball.0 + l.ball_r >= sw {
-                    ball.2 = -ball.2;
-                    ball.0 = ball.0.clamp(l.ball_r, sw - l.ball_r);
-                }
-                if ball.1 - l.ball_r <= 0.0 {
-                    ball.3 = -ball.3;
-                    ball.1 = l.ball_r;
-                }
-
-                // Paddle: bounce with angle from hit offset.
-                if ball.3 > 0.0
-                    && ball.1 + l.ball_r >= l.paddle_y
-                    && ball.1 - l.ball_r <= l.paddle_y + l.paddle_h
-                    && ball.0 >= paddle_x - l.paddle_w / 2.0
-                    && ball.0 <= paddle_x + l.paddle_w / 2.0
+            // Power-ups fall.
+            for p in powerups.iter_mut() {
+                p.y += p.vy * dt;
+            }
+            let mut caught: Vec<PowerUp> = Vec::new();
+            powerups.retain(|p| {
+                if p.y - 17.0 <= l.paddle_y
+                    && p.y + 17.0 >= l.paddle_y
+                    && p.x >= paddle_x - eff_pw / 2.0
+                    && p.x <= paddle_x + eff_pw / 2.0
                 {
-                    let offset = ((ball.0 - paddle_x) / (l.paddle_w / 2.0)).clamp(-1.0, 1.0);
-                    let ang = offset * 1.0; // up to ~57 degrees
-                    let len = (1.0 + ang * ang).sqrt();
-                    ball.2 = speed * ang / len;
-                    ball.3 = -speed / len;
-                    ball.1 = l.paddle_y - l.ball_r;
+                    caught.push(PowerUp {
+                        x: p.x,
+                        y: p.y,
+                        vy: p.vy,
+                        kind: p.kind,
+                    });
+                    return false;
                 }
-
-                // Bricks: circle vs rect, expanded by the ball radius.
-                for row in 0..ROWS {
-                    for col in 0..COLS {
-                        let idx = row * COLS + col;
-                        if hits[idx] {
-                            continue;
+                p.y < sh + 20.0
+            });
+            for p in caught {
+                match p.kind {
+                    PowerKind::Wide => {
+                        wide_t = 10.0;
+                        popups.push(Popup {
+                            x: paddle_x,
+                            y: l.paddle_y - 30.0,
+                            text: "WIDE!".into(),
+                            life: 0.9,
+                            r: 120,
+                            g: 220,
+                            b: 255,
+                        });
+                    }
+                    PowerKind::Slow => {
+                        slow_t = 8.0;
+                        popups.push(Popup {
+                            x: paddle_x,
+                            y: l.paddle_y - 30.0,
+                            text: "SLOW!".into(),
+                            life: 0.9,
+                            r: 120,
+                            g: 255,
+                            b: 200,
+                        });
+                    }
+                    PowerKind::Fire => {
+                        fire_t = 6.0;
+                        popups.push(Popup {
+                            x: paddle_x,
+                            y: l.paddle_y - 30.0,
+                            text: "FIRE!".into(),
+                            life: 0.9,
+                            r: 255,
+                            g: 140,
+                            b: 40,
+                        });
+                    }
+                    PowerKind::Life => {
+                        lives = (lives + 1).min(MAX_LIVES);
+                        popups.push(Popup {
+                            x: paddle_x,
+                            y: l.paddle_y - 30.0,
+                            text: "+1 LIFE".into(),
+                            life: 0.9,
+                            r: 255,
+                            g: 120,
+                            b: 120,
+                        });
+                    }
+                    PowerKind::Multi => {
+                        let snapshot: Vec<(f32, f32, f32, f32)> =
+                            balls.iter().map(|b| (b.x, b.y, b.dx, b.dy)).collect();
+                        for (bx, by, dx, dy) in snapshot {
+                            for sign in [-1.0f32, 1.0] {
+                                if balls.len() >= 5 {
+                                    break;
+                                }
+                                let ang = sign * 0.436; // 25 degrees
+                                let (s, c) = (ang.sin(), ang.cos());
+                                balls.push(Ball {
+                                    x: bx,
+                                    y: by,
+                                    dx: dx * c - dy * s,
+                                    dy: dx * s + dy * c,
+                                    trail: VecDeque::new(),
+                                });
+                            }
                         }
-                        let (bx, by, bw, bh) = brick_rect(&l, row, col);
-                        if ball.0 + l.ball_r >= bx
-                            && ball.0 - l.ball_r <= bx + bw
-                            && ball.1 + l.ball_r >= by
-                            && ball.1 - l.ball_r <= by + bh
-                        {
-                            hits[idx] = true;
-                            score += 10;
-                            ball.3 = -ball.3;
-                        }
+                        popups.push(Popup {
+                            x: paddle_x,
+                            y: l.paddle_y - 30.0,
+                            text: "MULTI-BALL!".into(),
+                            life: 0.9,
+                            r: 255,
+                            g: 220,
+                            b: 120,
+                        });
                     }
                 }
+            }
 
-                // Ball lost.
-                if ball.1 - l.ball_r > sh {
+            if started {
+                let eff_speed = base_speed * ramp_mult * if slow_t > 0.0 { 0.6 } else { 1.0 };
+                let mut lost_all = false;
+                let mut i = 0;
+                while i < balls.len() {
+                    let b = &mut balls[i];
+                    b.trail.push_back((b.x, b.y));
+                    if b.trail.len() > 8 {
+                        b.trail.pop_front();
+                    }
+                    b.x += b.dx * eff_speed * dt;
+                    b.y += b.dy * eff_speed * dt;
+
+                    // Walls.
+                    if b.x - l.ball_r <= 0.0 || b.x + l.ball_r >= sw {
+                        b.dx = -b.dx;
+                        b.x = b.x.clamp(l.ball_r, sw - l.ball_r);
+                    }
+                    if b.y - l.ball_r <= 0.0 {
+                        b.dy = -b.dy;
+                        b.y = l.ball_r;
+                    }
+
+                    // Paddle bounce with angle from hit offset.
+                    if b.dy > 0.0
+                        && b.y + l.ball_r >= l.paddle_y
+                        && b.y - l.ball_r <= l.paddle_y + l.paddle_h
+                        && b.x >= paddle_x - eff_pw / 2.0
+                        && b.x <= paddle_x + eff_pw / 2.0
+                    {
+                        let offset = ((b.x - paddle_x) / (eff_pw / 2.0)).clamp(-1.0, 1.0);
+                        let ang = offset * 1.0;
+                        b.dx = ang.sin();
+                        b.dy = -ang.cos();
+                        b.y = l.paddle_y - l.ball_r;
+                        combo = 0;
+                        paddle_squash = 1.0;
+                        shake_t = 0.08;
+                        shake_mag = 1.5;
+                        spawn_burst(
+                            &mut particles,
+                            &mut rng,
+                            b.x,
+                            l.paddle_y,
+                            (255, 255, 255),
+                            3,
+                            90.0,
+                        );
+                    }
+
+                    // Bricks: one per ball per frame.
+                    'brick: for row in 0..hp.len() {
+                        for col in 0..hp[row].len() {
+                            if hp[row][col] == 0 {
+                                continue;
+                            }
+                            let (bx, by, bw, bh) = brick_rect(&l, row, col);
+                            if b.x + l.ball_r >= bx
+                                && b.x - l.ball_r <= bx + bw
+                                && b.y + l.ball_r >= by
+                                && b.y - l.ball_r <= by + bh
+                            {
+                                let center_x = bx + bw / 2.0;
+                                let center_y = by + bh / 2.0;
+                                hp[row][col] -= 1;
+                                let rgb = brick_color(max_hp[row][col]);
+                                if hp[row][col] == 0 {
+                                    combo += 1;
+                                    let gained = 10 * (1 + combo / 8);
+                                    score += gained;
+                                    ramp_mult = (ramp_mult + 0.01).min(1.6);
+                                    spawn_burst(
+                                        &mut particles,
+                                        &mut rng,
+                                        center_x,
+                                        center_y,
+                                        rgb,
+                                        16,
+                                        220.0,
+                                    );
+                                    popups.push(Popup {
+                                        x: center_x,
+                                        y: center_y,
+                                        text: format!("+{gained}"),
+                                        life: 0.8,
+                                        r: 255,
+                                        g: 255,
+                                        b: 255,
+                                    });
+                                    shake_t = 0.12;
+                                    shake_mag = 3.0;
+                                    if rng.next() < DROP_CHANCE {
+                                        let kind = match rng.next() {
+                                            r if r < 0.25 => PowerKind::Wide,
+                                            r if r < 0.45 => PowerKind::Multi,
+                                            r if r < 0.65 => PowerKind::Slow,
+                                            r if r < 0.85 => PowerKind::Fire,
+                                            _ => PowerKind::Life,
+                                        };
+                                        powerups.push(PowerUp {
+                                            x: center_x,
+                                            y: center_y,
+                                            vy: sh * 0.28,
+                                            kind,
+                                        });
+                                    }
+                                } else {
+                                    // Cracked, not destroyed: small burst, no bounce change.
+                                    spawn_burst(
+                                        &mut particles,
+                                        &mut rng,
+                                        center_x,
+                                        center_y,
+                                        rgb,
+                                        6,
+                                        120.0,
+                                    );
+                                    score += 5;
+                                }
+                                if fire_t <= 0.0 {
+                                    b.dy = -b.dy;
+                                }
+                                break 'brick;
+                            }
+                        }
+                    }
+
+                    if b.y - l.ball_r > sh {
+                        balls.remove(i);
+                        lost_all = balls.is_empty();
+                        continue;
+                    }
+                    i += 1;
+                }
+
+                if lost_all {
                     lives -= 1;
+                    shake_t = 0.25;
+                    shake_mag = 6.0;
+                    spawn_burst(
+                        &mut particles,
+                        &mut rng,
+                        sw / 2.0,
+                        sh - 10.0,
+                        (255, 80, 80),
+                        24,
+                        260.0,
+                    );
                     if lives == 0 {
                         game_over = true;
                         won = false;
                     } else {
                         started = false;
-                        ball = serve(sw, sh, speed);
+                        balls = vec![serve_ball(sw, sh)];
+                        powerups.clear();
                     }
                 }
 
-                if hits.iter().all(|&h| h) {
-                    game_over = true;
-                    won = true;
+                // Level cleared?
+                if hp.iter().flatten().all(|&v| v == 0) {
+                    if level + 1 >= LEVELS.len() {
+                        game_over = true;
+                        won = true;
+                    } else {
+                        level_clear_t = 1.5;
+                        balls.clear();
+                        powerups.clear();
+                    }
                 }
             }
         }
+
+        // Particles and popups always animate.
+        for p in particles.iter_mut() {
+            p.vy += 900.0 * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt;
+        }
+        particles.retain(|p| p.life > 0.0);
+        for p in popups.iter_mut() {
+            p.y -= 40.0 * dt;
+            p.life -= dt;
+        }
+        popups.retain(|p| p.life > 0.0);
+        shake_t = (shake_t - dt).max(0.0);
+
+        // Screen shake offset.
+        let (ox, oy) = if shake_t > 0.0 {
+            let m = shake_mag * (shake_t / 0.25).min(1.0);
+            (
+                (rng.next() * 2.0 - 1.0) * m,
+                (rng.next() * 2.0 - 1.0) * m,
+            )
+        } else {
+            (0.0, 0.0)
+        };
 
         unsafe {
             ffi::BeginDrawing();
             ffi::ClearBackground(color(10, 12, 20));
 
-            // Bricks, brighter on upper rows.
-            for row in 0..ROWS {
-                for col in 0..COLS {
-                    if hits[row * COLS + col] {
+            // Bricks.
+            for row in 0..hp.len() {
+                for col in 0..hp[row].len() {
+                    if hp[row][col] == 0 {
                         continue;
                     }
                     let (bx, by, bw, bh) = brick_rect(&l, row, col);
-                    let shade = (90 + (ROWS - row) * 28).min(255) as u8;
-                    ffi::DrawRectangle(bx as i32, by as i32, bw as i32, bh as i32, color(70, shade, 255));
+                    let rgb = brick_color(max_hp[row][col]);
+                    ffi::DrawRectangle(
+                        (bx + ox) as i32,
+                        (by + oy) as i32,
+                        bw as i32,
+                        bh as i32,
+                        color(rgb.0, rgb.1, rgb.2),
+                    );
+                    // Crack lines when damaged.
+                    if hp[row][col] < max_hp[row][col] {
+                        ffi::DrawLine(
+                            (bx + ox) as i32,
+                            (by + oy) as i32,
+                            (bx + bw * 0.5 + ox) as i32,
+                            (by + bh * 0.5 + oy) as i32,
+                            color(20, 20, 20),
+                        );
+                        ffi::DrawLine(
+                            (bx + bw * 0.5 + ox) as i32,
+                            (by + bh * 0.5 + oy) as i32,
+                            (bx + bw + ox) as i32,
+                            (by + bh + oy) as i32,
+                            color(20, 20, 20),
+                        );
+                    }
                 }
             }
 
+            // Power-ups.
+            for p in &powerups {
+                let (label, rgb) = match p.kind {
+                    PowerKind::Wide => ("W", (120, 220, 255)),
+                    PowerKind::Multi => ("x3", (255, 220, 120)),
+                    PowerKind::Slow => ("S", (120, 255, 200)),
+                    PowerKind::Fire => ("F", (255, 140, 40)),
+                    PowerKind::Life => ("+", (255, 120, 120)),
+                };
+                ffi::DrawRectangle(
+                    (p.x - 19.0 + ox) as i32,
+                    (p.y - 19.0 + oy) as i32,
+                    38,
+                    38,
+                    color(10, 10, 16),
+                );
+                ffi::DrawRectangle(
+                    (p.x - 17.0 + ox) as i32,
+                    (p.y - 17.0 + oy) as i32,
+                    34,
+                    34,
+                    color(rgb.0, rgb.1, rgb.2),
+                );
+                let tw = text_width(label, 20);
+                draw_text(
+                    label,
+                    (p.x - tw as f32 / 2.0 + ox) as i32,
+                    (p.y - 12.0 + oy) as i32,
+                    20,
+                    color(10, 10, 16),
+                );
+            }
+
+            // Paddle with squash.
+            let sq_w = eff_paddle_w(l.paddle_w, wide_t) * (1.0 + 0.15 * paddle_squash);
+            let sq_h = l.paddle_h * (1.0 - 0.35 * paddle_squash);
             ffi::DrawRectangle(
-                (paddle_x - l.paddle_w / 2.0) as i32,
-                l.paddle_y as i32,
-                l.paddle_w as i32,
-                l.paddle_h as i32,
+                (paddle_x - sq_w / 2.0 + ox) as i32,
+                (l.paddle_y + oy) as i32,
+                sq_w as i32,
+                sq_h as i32,
                 color(255, 255, 255),
             );
-            ffi::DrawCircle(ball.0 as i32, ball.1 as i32, l.ball_r, color(255, 200, 50));
 
-            draw_text(&format!("Score: {score}"), 12, 12, 20, color(255, 255, 255));
-            draw_text(&format!("Lives: {lives}"), 12, 38, 20, color(255, 255, 255));
+            // Balls with trail.
+            for b in &balls {
+                for (ti, (tx, ty)) in b.trail.iter().enumerate() {
+                    let fade = (ti + 1) as f32 / b.trail.len().max(1) as f32;
+                    let (r, g, bl) = if fire_t > 0.0 {
+                        (255, 120, 40)
+                    } else {
+                        (255, 200, 50)
+                    };
+                    ffi::DrawCircle(
+                        (tx + ox) as i32,
+                        (ty + oy) as i32,
+                        l.ball_r * fade * 0.8,
+                        color_a(r, g, bl, (80.0 * fade) as u8),
+                    );
+                }
+                let (r, g, bl) = if fire_t > 0.0 {
+                    (255, 90, 30)
+                } else {
+                    (255, 200, 50)
+                };
+                ffi::DrawCircle((b.x + ox) as i32, (b.y + oy) as i32, l.ball_r, color(r, g, bl));
+            }
 
-            if game_over {
+            // Particles.
+            for p in &particles {
+                let fade = (p.life / p.max_life).clamp(0.0, 1.0);
+                ffi::DrawCircle(
+                    (p.x + ox) as i32,
+                    (p.y + oy) as i32,
+                    p.size * fade,
+                    color_a(p.r, p.g, p.b, (255.0 * fade) as u8),
+                );
+            }
+
+            // Floating score popups.
+            for p in &popups {
+                let fade = (p.life / 0.8).clamp(0.0, 1.0);
+                draw_text(
+                    &p.text,
+                    (p.x + ox) as i32 - text_width(&p.text, 18) / 2,
+                    (p.y + oy) as i32,
+                    18,
+                    color_a(p.r, p.g, p.b, (255.0 * fade) as u8),
+                );
+            }
+
+            // HUD.
+            draw_text(&format!("Score: {score}"), 12 + ox as i32, 12 + oy as i32, 20, color(255, 255, 255));
+            draw_text(
+                &format!("Lives: {lives}"),
+                12 + ox as i32,
+                38 + oy as i32,
+                20,
+                color(255, 255, 255),
+            );
+            draw_text(
+                &format!("LV{} {}", level + 1, LEVELS[level].0),
+                12 + ox as i32,
+                64 + oy as i32,
+                20,
+                color(160, 180, 255),
+            );
+            if combo >= 3 {
+                draw_text(
+                    &format!("COMBO x{combo}"),
+                    sw as i32 - text_width(&format!("COMBO x{combo}"), 24) - 12,
+                    12 + oy as i32,
+                    24,
+                    color(255, 220, 80),
+                );
+            }
+            // Active effect timers.
+            let mut ey = 64;
+            if wide_t > 0.0 {
+                draw_text(&format!("WIDE {:.0}s", wide_t), sw as i32 - 110, ey + oy as i32, 18, color(120, 220, 255));
+                ey += 24;
+            }
+            if slow_t > 0.0 {
+                draw_text(&format!("SLOW {:.0}s", slow_t), sw as i32 - 110, ey + oy as i32, 18, color(120, 255, 200));
+                ey += 24;
+            }
+            if fire_t > 0.0 {
+                draw_text(&format!("FIRE {:.0}s", fire_t), sw as i32 - 110, ey + oy as i32, 18, color(255, 140, 40));
+            }
+
+            if level_clear_t > 0.0 {
+                let msg = "LEVEL CLEARED!";
+                draw_text(
+                    msg,
+                    (sw as i32 - text_width(msg, 40)) / 2,
+                    (sh as i32) / 2 - 20,
+                    40,
+                    color(120, 255, 160),
+                );
+            } else if game_over {
                 let msg = if won { "YOU WIN!" } else { "GAME OVER" };
-                let size = 40;
-                let w = text_width(msg, size);
-                draw_text(msg, (sw as i32 - w) / 2, (sh as i32) / 2 - 40, size, color(255, 100, 100));
+                draw_text(
+                    msg,
+                    (sw as i32 - text_width(msg, 40)) / 2,
+                    (sh as i32) / 2 - 40,
+                    40,
+                    color(255, 100, 100),
+                );
+                draw_text(
+                    &format!("Final score: {score}"),
+                    (sw as i32 - text_width(&format!("Final score: {score}"), 22)) / 2,
+                    (sh as i32) / 2,
+                    22,
+                    color(255, 255, 255),
+                );
                 let hint = "Press A to play again";
-                let hw = text_width(hint, 20);
-                draw_text(hint, (sw as i32 - hw) / 2, (sh as i32) / 2, 20, color(255, 255, 255));
+                draw_text(
+                    hint,
+                    (sw as i32 - text_width(hint, 20)) / 2,
+                    (sh as i32) / 2 + 32,
+                    20,
+                    color(255, 255, 255),
+                );
             } else if !started {
                 let hint = "Press A to serve";
-                let hw = text_width(hint, 20);
-                draw_text(hint, (sw as i32 - hw) / 2, (sh as i32) / 2, 20, color(255, 255, 255));
+                draw_text(
+                    hint,
+                    (sw as i32 - text_width(hint, 20)) / 2,
+                    (sh as i32) / 2,
+                    20,
+                    color(255, 255, 255),
+                );
             }
             ffi::EndDrawing();
         }
