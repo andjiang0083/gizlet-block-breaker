@@ -175,9 +175,9 @@ fn text_width(text: &str, size: i32) -> i32 {
 
 fn brick_color(hp: u8) -> (u8, u8, u8) {
     match hp {
-        1 => (70, 120, 255),
-        2 => (230, 140, 40),
-        _ => (230, 60, 60),
+        1 => (0, 229, 255),   // cyan
+        2 => (255, 0, 200),   // magenta
+        _ => (255, 140, 0),   // orange
     }
 }
 
@@ -266,6 +266,98 @@ fn eff_paddle_w(base: f32, wide_t: f32) -> f32 {
     base * if wide_t > 0.0 { 1.6 } else { 1.0 }
 }
 
+fn neon_text(text: &str, x: i32, y: i32, size: i32, rgb: (u8, u8, u8)) {
+    // Magenta shadow, then bright main color.
+    draw_text(text, x + 2, y + 2, size, color_a(255, 0, 160, 140));
+    draw_text(text, x, y, size, color(rgb.0, rgb.1, rgb.2));
+}
+
+fn glow_rect(x: f32, y: f32, w: f32, h: f32, rgb: (u8, u8, u8), expand: f32, alpha: u8) {
+    unsafe {
+        ffi::DrawRectangle(
+            (x - expand) as i32,
+            (y - expand) as i32,
+            (w + expand * 2.0) as i32,
+            (h + expand * 2.0) as i32,
+            color_a(rgb.0, rgb.1, rgb.2, alpha),
+        );
+    }
+}
+
+/// Cyberpunk backdrop: gradient sky, synthwave sun, perspective grid floor,
+/// and ambient dust drifting upward.
+fn draw_background(sw: f32, sh: f32, now: f64, dust: &[(f32, f32, f32, f32)]) {
+    unsafe {
+        ffi::DrawRectangleGradientV(0, 0, sw as i32, sh as i32, color(24, 4, 48), color(0, 36, 52));
+        // Synthwave sun with growing stripe cuts.
+        let sx = sw * 0.72;
+        let sy = sh * 0.30;
+        let sr = (sw.min(sh) * 0.17).max(30.0);
+        ffi::DrawCircleGradient(
+            ffi::Vector2 { x: sx, y: sy },
+            sr,
+            color(255, 220, 80),
+            color(255, 0, 180),
+        );
+        let mut yy = sy + sr * 0.05;
+        let mut th = sr * 0.04;
+        while yy < sy + sr {
+            ffi::DrawRectangle(
+                (sx - sr) as i32,
+                yy as i32,
+                (sr * 2.0) as i32,
+                th as i32,
+                color_a(24, 4, 48, 220),
+            );
+            yy += th + sr * 0.12;
+            th *= 1.45;
+        }
+        // Perspective grid floor scrolling toward the viewer.
+        let horizon = sh * 0.55;
+        let phase = (now * 0.35).fract() as f32;
+        for i in 1..=12 {
+            let p = ((i as f32 + phase) / 13.0).powf(2.2);
+            let y = horizon + (sh - horizon) * p;
+            ffi::DrawRectangle(
+                0,
+                y as i32,
+                sw as i32,
+                1,
+                color_a(0, 229, 255, (30.0 + 90.0 * p) as u8),
+            );
+        }
+        for k in -10..=10 {
+            ffi::DrawLine(
+                (sw / 2.0 + k as f32 * 8.0) as i32,
+                horizon as i32,
+                (sw / 2.0 + k as f32 * 95.0) as i32,
+                sh as i32,
+                color_a(0, 229, 255, 55),
+            );
+        }
+        // Ambient dust.
+        for &(fx, fy, speed, size) in dust {
+            let y = (fy * sh - now as f32 * speed * sh).rem_euclid(sh);
+            ffi::DrawCircle((fx * sw) as i32, y as i32, size, color_a(0, 229, 255, 70));
+        }
+    }
+}
+
+fn draw_frame_and_scanlines(sw: f32, sh: f32) {
+    unsafe {
+        let c = color_a(0, 229, 255, 90);
+        ffi::DrawRectangle(0, 0, sw as i32, 2, c);
+        ffi::DrawRectangle(0, sh as i32 - 2, sw as i32, 2, c);
+        ffi::DrawRectangle(0, 0, 2, sh as i32, c);
+        ffi::DrawRectangle(sw as i32 - 2, 0, 2, sh as i32, c);
+        let mut y = 0;
+        while y < sh as i32 {
+            ffi::DrawRectangle(0, y, sw as i32, 1, color_a(0, 0, 0, 14));
+            y += 4;
+        }
+    }
+}
+
 fn main() {
     unsafe {
         ffi::SetTraceLogLevel(ffi::TraceLogLevel::LOG_ERROR as i32);
@@ -314,6 +406,19 @@ fn main() {
     let mut shake_mag: f32 = 0.0;
     let mut paddle_squash: f32 = 0.0;
     let mut last_size = (0, 0);
+    let mut level_start: f64 = -1.0;
+    // Ambient dust, generated once: (x fraction, y fraction, speed, size).
+    let mut dust_rng = Rng(0xABCD_1234);
+    let dust: Vec<(f32, f32, f32, f32)> = (0..36)
+        .map(|_| {
+            (
+                dust_rng.next(),
+                dust_rng.next(),
+                0.02 + dust_rng.next() * 0.05,
+                1.0 + dust_rng.next() * 2.0,
+            )
+        })
+        .collect();
 
     while unsafe { !ffi::WindowShouldClose() } {
         let sw = unsafe { ffi::GetScreenWidth() as f32 };
@@ -322,6 +427,9 @@ fn main() {
         let base_speed = sw.max(sh) * 0.42 * (1.0 + 0.08 * level as f32);
         let dt = unsafe { ffi::GetFrameTime() }.clamp(0.0, 0.05);
         let now = unsafe { ffi::GetTime() };
+        if level_start < 0.0 {
+            level_start = now;
+        }
 
         if (sw as i32, sh as i32) != last_size {
             last_size = (sw as i32, sh as i32);
@@ -361,6 +469,7 @@ fn main() {
             particles.clear();
             popups.clear();
             powerups.clear();
+            level_start = now;
         }
 
         if !started && !game_over && frame.active(Button::A) {
@@ -382,6 +491,7 @@ fn main() {
                 paddle_x = sw / 2.0;
                 balls = vec![serve_ball(sw, sh)];
                 powerups.clear();
+                level_start = now;
             }
         }
 
@@ -713,44 +823,68 @@ fn main() {
 
         unsafe {
             ffi::BeginDrawing();
-            ffi::ClearBackground(color(10, 12, 20));
+            draw_background(sw, sh, now, &dust);
 
-            // Bricks.
+            // Bricks with glow, spawn-in animation and breathing pulse.
             for row in 0..hp.len() {
                 for col in 0..hp[row].len() {
                     if hp[row][col] == 0 {
                         continue;
                     }
                     let (bx, by, bw, bh) = brick_rect(&l, row, col);
+                    let spawn_t = ((now - level_start - row as f64 * 0.06) / 0.25)
+                        .clamp(0.0, 1.0) as f32;
+                    let pulse = 0.85
+                        + 0.15 * (now as f32 * 3.0 + row as f32 * 0.5 + col as f32 * 0.3).sin();
                     let rgb = brick_color(max_hp[row][col]);
+                    let scale = 0.6 + 0.4 * spawn_t;
+                    let w2 = bw * scale;
+                    let h2 = bh * scale;
+                    let cx = bx + bw / 2.0 - w2 / 2.0;
+                    let cy = by + bh / 2.0 - h2 / 2.0;
+                    glow_rect(cx + ox, cy + oy, w2, h2, rgb, 5.0, 35);
+                    glow_rect(cx + ox, cy + oy, w2, h2, rgb, 2.0, 70);
                     ffi::DrawRectangle(
-                        (bx + ox) as i32,
-                        (by + oy) as i32,
-                        bw as i32,
-                        bh as i32,
-                        color(rgb.0, rgb.1, rgb.2),
+                        (cx + ox) as i32,
+                        (cy + oy) as i32,
+                        w2 as i32,
+                        h2 as i32,
+                        color_a(
+                            (rgb.0 as f32 * pulse) as u8,
+                            (rgb.1 as f32 * pulse) as u8,
+                            (rgb.2 as f32 * pulse) as u8,
+                            (255.0 * spawn_t) as u8,
+                        ),
+                    );
+                    // Glass top highlight.
+                    ffi::DrawRectangle(
+                        (cx + ox) as i32,
+                        (cy + oy) as i32,
+                        w2 as i32,
+                        2,
+                        color_a(255, 255, 255, (180.0 * spawn_t) as u8),
                     );
                     // Crack lines when damaged.
                     if hp[row][col] < max_hp[row][col] {
                         ffi::DrawLine(
-                            (bx + ox) as i32,
-                            (by + oy) as i32,
-                            (bx + bw * 0.5 + ox) as i32,
-                            (by + bh * 0.5 + oy) as i32,
+                            (cx + ox) as i32,
+                            (cy + oy) as i32,
+                            (cx + w2 * 0.5 + ox) as i32,
+                            (cy + h2 * 0.5 + oy) as i32,
                             color(20, 20, 20),
                         );
                         ffi::DrawLine(
-                            (bx + bw * 0.5 + ox) as i32,
-                            (by + bh * 0.5 + oy) as i32,
-                            (bx + bw + ox) as i32,
-                            (by + bh + oy) as i32,
+                            (cx + w2 * 0.5 + ox) as i32,
+                            (cy + h2 * 0.5 + oy) as i32,
+                            (cx + w2 + ox) as i32,
+                            (cy + h2 + oy) as i32,
                             color(20, 20, 20),
                         );
                     }
                 }
             }
 
-            // Power-ups.
+            // Power-ups, pulsing with a glow halo.
             for p in &powerups {
                 let (label, rgb) = match p.kind {
                     PowerKind::Wide => ("W", (120, 220, 255)),
@@ -759,18 +893,20 @@ fn main() {
                     PowerKind::Fire => ("F", (255, 140, 40)),
                     PowerKind::Life => ("+", (255, 120, 120)),
                 };
+                let half = 17.0 * (1.0 + 0.08 * (now as f32 * 6.0).sin());
+                glow_rect(p.x + ox, p.y + oy, half * 2.0, half * 2.0, rgb, 5.0, 40);
                 ffi::DrawRectangle(
-                    (p.x - 19.0 + ox) as i32,
-                    (p.y - 19.0 + oy) as i32,
-                    38,
-                    38,
+                    (p.x - half - 2.0 + ox) as i32,
+                    (p.y - half - 2.0 + oy) as i32,
+                    (half * 2.0 + 4.0) as i32,
+                    (half * 2.0 + 4.0) as i32,
                     color(10, 10, 16),
                 );
                 ffi::DrawRectangle(
-                    (p.x - 17.0 + ox) as i32,
-                    (p.y - 17.0 + oy) as i32,
-                    34,
-                    34,
+                    (p.x - half + ox) as i32,
+                    (p.y - half + oy) as i32,
+                    (half * 2.0) as i32,
+                    (half * 2.0) as i32,
                     color(rgb.0, rgb.1, rgb.2),
                 );
                 let tw = text_width(label, 20);
@@ -783,39 +919,62 @@ fn main() {
                 );
             }
 
-            // Paddle with squash.
+            // Paddle with glow and a travelling energy segment.
             let sq_w = eff_paddle_w(l.paddle_w, wide_t) * (1.0 + 0.15 * paddle_squash);
             let sq_h = l.paddle_h * (1.0 - 0.35 * paddle_squash);
+            glow_rect(paddle_x - sq_w / 2.0 + ox, l.paddle_y + oy, sq_w, sq_h, (0, 229, 255), 6.0, 45);
+            glow_rect(paddle_x - sq_w / 2.0 + ox, l.paddle_y + oy, sq_w, sq_h, (0, 229, 255), 3.0, 90);
             ffi::DrawRectangle(
                 (paddle_x - sq_w / 2.0 + ox) as i32,
                 (l.paddle_y + oy) as i32,
                 sq_w as i32,
                 sq_h as i32,
-                color(255, 255, 255),
+                color(220, 250, 255),
+            );
+            let seg = (now as f32 * 160.0).rem_euclid(sq_w + 60.0) - 30.0;
+            ffi::DrawRectangle(
+                (paddle_x - sq_w / 2.0 + seg + ox) as i32,
+                (l.paddle_y + oy) as i32,
+                26,
+                sq_h as i32,
+                color_a(255, 255, 255, 220),
+            );
+            ffi::DrawRectangle(
+                (paddle_x - sq_w / 2.0 + ox) as i32,
+                (l.paddle_y + sq_h + oy) as i32,
+                sq_w as i32,
+                3,
+                color_a(255, 0, 160, 120),
             );
 
-            // Balls with trail.
+            // Balls with glow layers and a magenta->cyan gradient trail.
             for b in &balls {
                 for (ti, (tx, ty)) in b.trail.iter().enumerate() {
                     let fade = (ti + 1) as f32 / b.trail.len().max(1) as f32;
                     let (r, g, bl) = if fire_t > 0.0 {
                         (255, 120, 40)
                     } else {
-                        (255, 200, 50)
+                        (
+                            (255.0 * (1.0 - fade)) as u8,
+                            (229.0 * fade) as u8,
+                            (200.0 * (1.0 - fade) + 255.0 * fade) as u8,
+                        )
                     };
                     ffi::DrawCircle(
                         (tx + ox) as i32,
                         (ty + oy) as i32,
                         l.ball_r * fade * 0.8,
-                        color_a(r, g, bl, (80.0 * fade) as u8),
+                        color_a(r, g, bl, (90.0 * fade) as u8),
                     );
                 }
                 let (r, g, bl) = if fire_t > 0.0 {
                     (255, 90, 30)
                 } else {
-                    (255, 200, 50)
+                    (0, 229, 255)
                 };
-                ffi::DrawCircle((b.x + ox) as i32, (b.y + oy) as i32, l.ball_r, color(r, g, bl));
+                ffi::DrawCircle((b.x + ox) as i32, (b.y + oy) as i32, l.ball_r * 2.4, color_a(r, g, bl, 35));
+                ffi::DrawCircle((b.x + ox) as i32, (b.y + oy) as i32, l.ball_r * 1.6, color_a(r, g, bl, 70));
+                ffi::DrawCircle((b.x + ox) as i32, (b.y + oy) as i32, l.ball_r, color(255, 255, 255));
             }
 
             // Particles.
@@ -841,88 +1000,83 @@ fn main() {
                 );
             }
 
-            // HUD.
-            draw_text(&format!("Score: {score}"), 12 + ox as i32, 12 + oy as i32, 20, color(255, 255, 255));
-            draw_text(
-                &format!("Lives: {lives}"),
-                12 + ox as i32,
-                38 + oy as i32,
-                20,
-                color(255, 255, 255),
-            );
-            draw_text(
+            // HUD (neon).
+            neon_text(&format!("Score: {score}"), 12 + ox as i32, 12 + oy as i32, 20, (0, 229, 255));
+            neon_text(&format!("Lives: {lives}"), 12 + ox as i32, 38 + oy as i32, 20, (255, 0, 200));
+            neon_text(
                 &format!("LV{} {}", level + 1, LEVELS[level].0),
                 12 + ox as i32,
                 64 + oy as i32,
                 20,
-                color(160, 180, 255),
+                (120, 220, 255),
             );
             if combo >= 3 {
-                draw_text(
+                neon_text(
                     &format!("COMBO x{combo}"),
                     sw as i32 - text_width(&format!("COMBO x{combo}"), 24) - 12,
                     12 + oy as i32,
                     24,
-                    color(255, 220, 80),
+                    (255, 140, 0),
                 );
             }
             // Active effect timers.
             let mut ey = 64;
             if wide_t > 0.0 {
-                draw_text(&format!("WIDE {:.0}s", wide_t), sw as i32 - 110, ey + oy as i32, 18, color(120, 220, 255));
+                neon_text(&format!("WIDE {:.0}s", wide_t), sw as i32 - 110, ey + oy as i32, 18, (120, 220, 255));
                 ey += 24;
             }
             if slow_t > 0.0 {
-                draw_text(&format!("SLOW {:.0}s", slow_t), sw as i32 - 110, ey + oy as i32, 18, color(120, 255, 200));
+                neon_text(&format!("SLOW {:.0}s", slow_t), sw as i32 - 110, ey + oy as i32, 18, (120, 255, 200));
                 ey += 24;
             }
             if fire_t > 0.0 {
-                draw_text(&format!("FIRE {:.0}s", fire_t), sw as i32 - 110, ey + oy as i32, 18, color(255, 140, 40));
+                neon_text(&format!("FIRE {:.0}s", fire_t), sw as i32 - 110, ey + oy as i32, 18, (255, 140, 40));
             }
 
             if level_clear_t > 0.0 {
                 let msg = "LEVEL CLEARED!";
-                draw_text(
+                neon_text(
                     msg,
                     (sw as i32 - text_width(msg, 40)) / 2,
                     (sh as i32) / 2 - 20,
                     40,
-                    color(120, 255, 160),
+                    (0, 255, 160),
                 );
             } else if game_over {
                 let msg = if won { "YOU WIN!" } else { "GAME OVER" };
-                draw_text(
+                neon_text(
                     msg,
                     (sw as i32 - text_width(msg, 40)) / 2,
                     (sh as i32) / 2 - 40,
                     40,
-                    color(255, 100, 100),
+                    if won { (0, 255, 160) } else { (255, 60, 60) },
                 );
-                draw_text(
+                neon_text(
                     &format!("Final score: {score}"),
                     (sw as i32 - text_width(&format!("Final score: {score}"), 22)) / 2,
                     (sh as i32) / 2,
                     22,
-                    color(255, 255, 255),
+                    (220, 250, 255),
                 );
                 let hint = "Press A to play again";
-                draw_text(
+                neon_text(
                     hint,
                     (sw as i32 - text_width(hint, 20)) / 2,
                     (sh as i32) / 2 + 32,
                     20,
-                    color(255, 255, 255),
+                    (220, 250, 255),
                 );
             } else if !started {
                 let hint = "Press A to serve";
-                draw_text(
+                neon_text(
                     hint,
                     (sw as i32 - text_width(hint, 20)) / 2,
                     (sh as i32) / 2,
                     20,
-                    color(255, 255, 255),
+                    (220, 250, 255),
                 );
             }
+            draw_frame_and_scanlines(sw, sh);
             ffi::EndDrawing();
         }
     }
